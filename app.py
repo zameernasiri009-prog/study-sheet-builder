@@ -1,7 +1,7 @@
-# study-sheet-builderfrom io import BytesIO
+from io import BytesIO
 import re
 from flask import Flask, render_template_string, request, send_file
-from weasyprint import HTML
+from fpdf import FPDF
 
 app = Flask(__name__)
 
@@ -85,11 +85,11 @@ PAGE_HTML = """
       </div>
 
       <label for="title">Sheet Title</label>
-      <input id="title" name="title" type="text" placeholder="e.g., 7C Happy New Year? — Vocabulary & Answers" required>
+      <input id="title" name="title" type="text" placeholder="e.g., 8A Travel & Decisions" required>
 
       <label for="raw_text">Paste Your Text Here</label>
-      <textarea id="raw_text" name="raw_text" placeholder="Tip: You can use headings like Vocabulary:, Speaking Questions:, or Answer Keys:, or just paste lines directly.&#10;&#10;Vocabulary:&#10;celebration - a special event&#10;midnight - 12:00 at night&#10;&#10;Speaking:&#10;1. What did you do on New Year's Eve?&#10;&#10;Answers:&#10;drank&#10;bought" required></textarea>
-      <div class="hint">Lines ending with ":" automatically start a clean category box.</div>
+      <textarea id="raw_text" name="raw_text" placeholder="Vocabulary:&#10;destination - the place where someone is going&#10;&#10;Reading:&#10;Last month, Samira planned a short trip..." required></textarea>
+      <div class="hint">Lines ending with ":" automatically start a clean category section.</div>
 
       <button id="downloadBtn" class="btn" type="submit">Download PDF</button>
       <div id="status"></div>
@@ -110,7 +110,8 @@ PAGE_HTML = """
         const formData = new FormData(form);
         const res = await fetch("/generate-pdf", { method: "POST", body: formData });
         if (!res.ok) {
-          throw new Error("Could not generate PDF.");
+          const errText = await res.text();
+          throw new Error(errText || "Could not generate PDF.");
         }
 
         const blob = await res.blob();
@@ -140,6 +141,23 @@ PAGE_HTML = """
 """
 
 
+def clean_pdf_text(text: str) -> str:
+  # Normalize common dashes/quotes so core PDF fonts render cleanly
+  replacements = {
+      "—": "-",
+      "–": "-",
+      "’": "'",
+      "‘": "'",
+      "“": '"',
+      "”": '"',
+      "•": "-",
+      "\u00a0": " ",
+  }
+  for k, v in replacements.items():
+    text = text.replace(k, v)
+  return text.encode("latin-1", errors="replace").decode("latin-1")
+
+
 def parse_sections(raw_text: str):
   sections = []
   current_title = "Study Content"
@@ -150,8 +168,7 @@ def parse_sections(raw_text: str):
     if not line:
       continue
 
-    # Detect section headers like "Vocabulary:" or "## Vocabulary"
-    header_match = re.match(r"^(?:#+\s*)?([A-Za-z][A-Za-z0-9 /&_-]{1,40}):$", line)
+    header_match = re.match(r"^(?:#+\s*)?([A-Za-z][A-Za-z0-9 /&_-]{1,45}):$", line)
     if header_match:
       if current_items:
         sections.append((current_title, current_items))
@@ -167,103 +184,55 @@ def parse_sections(raw_text: str):
   return sections
 
 
-def render_sheet_html(level: str, title: str, sections, font_pt: float, pad_px: int, compact: bool) -> str:
-  section_blocks = []
+def render_fpdf_bytes(level: str, title: str, sections, font_pt: float, line_h: float, sec_gap: float):
+  pdf = FPDF(orientation="P", unit="mm", format="A4")
+  pdf.set_auto_page_break(auto=True, margin=10)
+  pdf.add_page()
+
+  usable_w = pdf.w - pdf.l_margin - pdf.r_margin
+
+  # Top level tag
+  pdf.set_font("Helvetica", style="B", size=max(7.5, font_pt - 1.5))
+  pdf.set_text_color(100, 116, 139)
+  pdf.cell(usable_w, 4.5, clean_pdf_text(level.upper()), ln=1)
+
+  # Title
+  pdf.set_font("Helvetica", style="B", size=font_pt + 5.5)
+  pdf.set_text_color(17, 24, 39)
+  pdf.multi_cell(usable_w, line_h + 2.2, clean_pdf_text(title))
+
+  # Divider line
+  y_line = pdf.get_y() + 1.5
+  pdf.set_draw_color(17, 24, 39)
+  pdf.set_line_width(0.5)
+  pdf.line(pdf.l_margin, y_line, pdf.w - pdf.r_margin, y_line)
+  pdf.ln(sec_gap)
+
+  # Sections
   for sec_title, items in sections:
-    lower = sec_title.lower()
-    is_compact_grid = compact and any(k in lower for k in ("answer", "key", "vocab", "word", "verb"))
+    pdf.set_font("Helvetica", style="B", size=font_pt + 1.5)
+    pdf.set_text_color(17, 24, 39)
+    pdf.cell(usable_w, line_h + 1.0, clean_pdf_text(sec_title), ln=1)
 
-    if is_compact_grid:
-      items_html = "".join(f"<div class='grid-item'>{item}</div>" for item in items)
-      body_html = f"<div class='grid-box'>{items_html}</div>"
-    else:
-      items_html = "".join(f"<li>{item}</li>" for item in items)
-      body_html = f"<ul class='list-box'>{items_html}</ul>"
+    pdf.set_draw_color(209, 213, 219)
+    pdf.set_line_width(0.25)
+    y_sec = pdf.get_y()
+    pdf.line(pdf.l_margin, y_sec, pdf.w - pdf.r_margin, y_sec)
+    pdf.ln(1.8)
 
-    section_blocks.append(f"""
-      <section class='sec'>
-        <h2>{sec_title}</h2>
-        {body_html}
-      </section>
-    """)
+    pdf.set_font("Helvetica", style="", size=font_pt)
+    pdf.set_text_color(31, 41, 55)
+    for item in items:
+      bullet_line = f"- {item}"
+      pdf.set_x(pdf.l_margin + 2)
+      pdf.multi_cell(usable_w - 2, line_h, clean_pdf_text(bullet_line))
 
-  sections_joined = "\n".join(section_blocks)
-  return f"""
-  <!doctype html>
-  <html>
-  <head>
-    <meta charset="utf-8">
-    <style>
-      @page {{
-        size: A4;
-        margin: 10mm;
-      }}
-      body {{
-        font-family: "DejaVu Sans", Arial, sans-serif;
-        font-size: {font_pt}pt;
-        line-height: 1.35;
-        color: #111827;
-        margin: 0;
-        padding: 0;
-      }}
-      .header {{
-        border-bottom: 2px solid #111827;
-        padding-bottom: 6px;
-        margin-bottom: {pad_px}px;
-      }}
-      .badge {{
-        font-size: {max(7.5, font_pt - 1.5)}pt;
-        text-transform: uppercase;
-        letter-spacing: 0.8px;
-        color: #4b5563;
-        font-weight: 700;
-      }}
-      h1 {{
-        margin: 2px 0 0 0;
-        font-size: {font_pt + 5.5}pt;
-        font-weight: 700;
-      }}
-      .sec {{
-        margin-bottom: {pad_px}px;
-        break-inside: avoid;
-      }}
-      h2 {{
-        font-size: {font_pt + 1.5}pt;
-        margin: 0 0 5px 0;
-        padding-bottom: 2px;
-        border-bottom: 1px solid #d1d5db;
-        color: #111827;
-      }}
-      .list-box {{
-        margin: 0;
-        padding-left: 18px;
-      }}
-      .list-box li {{
-        margin-bottom: 2px;
-      }}
-      .grid-box {{
-        display: flex;
-        flex-wrap: wrap;
-        gap: 4px 6px;
-      }}
-      .grid-item {{
-        background: #f9fafb;
-        border: 1px solid #e5e7eb;
-        border-radius: 4px;
-        padding: 2px 7px;
-        font-size: {max(7.5, font_pt - 0.8)}pt;
-      }}
-    </style>
-  </head>
-  <body>
-    <div class="header">
-      <div class="badge">{level}</div>
-      <h1>{title}</h1>
-    </div>
-    {sections_joined}
-  </body>
-  </html>
-  """
+    pdf.ln(sec_gap)
+
+  raw_out = pdf.output()
+  if isinstance(raw_out, (bytes, bytearray)):
+    return bytes(raw_out), len(pdf.pages)
+  return raw_out.encode("latin-1"), len(pdf.pages)
 
 
 def build_fitted_pdf(level: str, title: str, raw_text: str, fit_mode: str) -> bytes:
@@ -272,32 +241,29 @@ def build_fitted_pdf(level: str, title: str, raw_text: str, fit_mode: str) -> by
     sections = [("Notes", ["No text provided."])]
 
   if fit_mode == "natural":
-    html_str = render_sheet_html(level, title, sections, font_pt=10.5, pad_px=12, compact=False)
-    return HTML(string=html_str).write_pdf()
+    pdf_bytes, _ = render_fpdf_bytes(level, title, sections, font_pt=10.5, line_h=5.2, sec_gap=4.0)
+    return pdf_bytes
 
-  # Try progressively tighter layouts so content fits 1 page when possible
+  # Try progressively tighter layouts to fit on 1 A4 page cleanly
   candidates = [
-      (10.0, 10, True),
-      (9.0, 8, True),
-      (8.2, 6, True),
-      (7.5, 5, True),
+      (10.0, 4.7, 3.2),
+      (9.0, 4.2, 2.5),
+      (8.2, 3.8, 2.0),
+      (7.5, 3.4, 1.5),
   ]
 
-  last_pdf = None
-  for font_pt, pad_px, compact in candidates:
-    html_str = render_sheet_html(level, title, sections, font_pt=font_pt, pad_px=pad_px, compact=compact)
-    doc = HTML(string=html_str).render()
-    pdf_bytes = doc.write_pdf()
-    last_pdf = pdf_bytes
-    if len(doc.pages) <= 1:
+  last_bytes = None
+  for font_pt, line_h, sec_gap in candidates:
+    pdf_bytes, page_count = render_fpdf_bytes(level, title, sections, font_pt=font_pt, line_h=line_h, sec_gap=sec_gap)
+    last_bytes = pdf_bytes
+    if page_count <= 1:
       return pdf_bytes
 
-  # If it's longer than 1 page (e.g., 2 pages), return clean readable layout
   if fit_mode == "force_one":
-    return last_pdf
+    return last_bytes
 
-  clean_multi = render_sheet_html(level, title, sections, font_pt=9.5, pad_px=10, compact=True)
-  return HTML(string=clean_multi).write_pdf()
+  clean_bytes, _ = render_fpdf_bytes(level, title, sections, font_pt=9.5, line_h=4.5, sec_gap=3.0)
+  return clean_bytes
 
 
 @app.get("/")
@@ -307,20 +273,23 @@ def index():
 
 @app.post("/generate-pdf")
 def generate_pdf():
-  level = request.form.get("level", "Elementary").strip()
-  title = request.form.get("title", "Study Sheet").strip()
-  raw_text = request.form.get("raw_text", "").strip()
-  fit_mode = request.form.get("fit_mode", "auto_one").strip()
+  try:
+    level = request.form.get("level", "Elementary").strip()
+    title = request.form.get("title", "Study Sheet").strip()
+    raw_text = request.form.get("raw_text", "").strip()
+    fit_mode = request.form.get("fit_mode", "auto_one").strip()
 
-  pdf_bytes = build_fitted_pdf(level, title, raw_text, fit_mode)
-  safe_slug = re.sub(r"[^A-Za-z0-9_-]+", "_", title).strip("_") or "study_sheet"
+    pdf_bytes = build_fitted_pdf(level, title, raw_text, fit_mode)
+    safe_slug = re.sub(r"[^A-Za-z0-9_-]+", "_", title).strip("_") or "study_sheet"
 
-  return send_file(
-      BytesIO(pdf_bytes),
-      mimetype="application/pdf",
-      as_attachment=True,
-      download_name=f"{safe_slug}.pdf",
-  )
+    return send_file(
+        BytesIO(pdf_bytes),
+        mimetype="application/pdf",
+        as_attachment=True,
+        download_name=f"{safe_slug}.pdf",
+    )
+  except Exception as e:
+    return f"PDF generation failed: {e}", 500
 
 
 if __name__ == "__main__":
